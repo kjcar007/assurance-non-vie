@@ -1,0 +1,590 @@
+###############################################################################
+#  ACTU-F4001 — Assurance Non-Vie II — Projet
+#  Partie GAM : modélisation de la fréquence de sinistres RC auto
+#     - sinistres matériels  : claim_nb_tpl_md
+#     - sinistres corporels  : claim_nb_tpl_bi
+#
+#  Modèle : N_i | X_i ~ Poisson(mu_i),
+#           log(mu_i) = log(d_i) + b0 + sum_j b_j X_ij + sum_k f_k(X_ik)
+#  (d_i = admi_risk_exposure en offset, f_k = splines pénalisées de mgcv)
+#
+#  Démarche (inspirée du cours GLM/GAM et du rapport fourni) :
+#   0. Import + correction du format des nombres
+#   1. Nettoyage / regroupement des modalités
+#   2. Découpage apprentissage / validation (80/20)
+#   3. Sélection forward par validation croisée 5-folds (log-vraisemblance Poisson)
+#   4. Élimination backward par test du chi² de déviance
+#   5. Tests de regroupement de modalités (veh_fuel, veh_use)
+#   6. Tests d'interactions (chi² + AIC)
+#   7. Modèle final : résumé, effets lissés, déviance train / validation
+#   8. Comparaison avec un GLM et vérification par backfitting « manuel »
+###############################################################################
+
+# ----------------------------------------------------------------------------
+# Paramètres
+# ----------------------------------------------------------------------------
+# Chemin du fichier : sous Windows, utiliser des / (ou des doubles \\), et une
+# seule paire de guillemets. Si le fichier est introuvable, une fenêtre
+# s'ouvre pour le choisir.
+DATA_PATH     <- "C:/Users/kwend/OneDrive/Bureau/projet stat/sample_auto_ulb_train_80.csv"
+if (!file.exists(DATA_PATH)) DATA_PATH <- file.choose()
+# Les résultats sont écrits dans le même dossier que les données
+OUT_DIR       <- file.path(dirname(DATA_PATH), "outputs_gam")
+RUN_SELECTION <- TRUE    # FALSE = on saute la sélection (longue) et on prend
+                         #         directement les formules FINAL_* plus bas
+K_FOLDS       <- 5
+SEED          <- 2025
+N_CORES       <- max(1, parallel::detectCores() - 1)
+
+pkgs <- c("mgcv", "parallel")
+for (p in pkgs) if (!requireNamespace(p, quietly = TRUE)) install.packages(p)
+library(mgcv)
+library(parallel)
+
+dir.create(OUT_DIR, showWarnings = FALSE)
+set.seed(SEED)
+
+# Sous Windows, mclapply ne parallélise pas : on passe en séquentiel.
+PAR_CORES <- if (.Platform$OS.type == "windows") 1 else N_CORES
+
+# ----------------------------------------------------------------------------
+# 0. Import des données
+# ----------------------------------------------------------------------------
+# Le fichier est séparé par des « ; ». Dans la version fournie, le séparateur
+# décimal a disparu (ex. exposition 0.629705681 écrite « 629705681 »,
+# latitude 50.876 écrite « 5087645176 »). On lit ces colonnes en texte et on
+# remet la virgule au bon endroit. Si ton fichier a déjà des décimales
+# correctes, la fonction le détecte et ne change rien.
+raw <- read.csv2(DATA_PATH, sep = ";", dec = ",", stringsAsFactors = FALSE,
+                 encoding = "latin1", na.strings = c("NA", ""),
+                 colClasses = c(admi_risk_exposure = "character",
+                                geo_postcode_lat   = "character",
+                                geo_postcode_lng   = "character"))
+
+fix_decimal <- function(x, n_int) {
+  # n_int = nombre de chiffres avant la virgule
+  x <- trimws(x)
+  if (any(grepl("[.,]", x))) return(as.numeric(sub(",", ".", x)))
+  as.numeric(x) / 10^(nchar(x) - n_int)
+}
+raw$admi_risk_exposure <- fix_decimal(raw$admi_risk_exposure, 0)  # 0.xxx
+raw$geo_postcode_lat   <- fix_decimal(raw$geo_postcode_lat,   2)  # 5x.xxx
+raw$geo_postcode_lng   <- fix_decimal(raw$geo_postcode_lng,   1)  # x.xxx
+
+stopifnot(all(raw$admi_risk_exposure > 0 & raw$admi_risk_exposure <= 1),
+          all(raw$geo_postcode_lat > 49 & raw$geo_postcode_lat < 52),
+          all(raw$geo_postcode_lng > 2  & raw$geo_postcode_lng < 7))
+
+# ----------------------------------------------------------------------------
+# 1. Nettoyage et regroupements
+# ----------------------------------------------------------------------------
+df <- raw
+
+# veh_years_claim_free : ~70 % de NA -> supprimée (comme dans le rapport)
+df$veh_years_claim_free <- NULL
+
+# 0 = information non renseignée pour la puissance et le poids -> médiane.
+# (veh_age = 0 et cont_seniority = 0 sont de vraies valeurs : véhicule neuf,
+#  nouveau contrat, on les garde.)
+for (v in c("veh_power", "veh_weight", "veh_value")) {
+  med <- median(df[[v]][df[[v]] > 0], na.rm = TRUE)
+  df[[v]][is.na(df[[v]]) | df[[v]] == 0] <- med
+}
+
+# Conducteur additionnel : NA du flag = pas d'âge renseigné -> pas de second
+# conducteur. Quand flag = 0, driv_y_age n'a pas de sens : on met une valeur
+# quelconque (médiane) qui sera annulée par le « by = » plus bas.
+df$driv_y_add_flg[is.na(df$driv_y_add_flg)] <- 0
+df$driv_y_add_flg <- factor(df$driv_y_add_flg, levels = c(0, 1),
+                            labels = c("non", "oui"))
+# facteur ORDONNÉ pour le by= : la spline n'est estimée que pour « oui »
+# et reste centrée, donc pas de confusion avec l'effet principal du flag.
+df$driv_y_add_of <- factor(df$driv_y_add_flg, ordered = TRUE)
+df$driv_y_age[is.na(df$driv_y_age)] <- median(df$driv_y_age, na.rm = TRUE)
+
+# Marques regroupées par origine
+make_grp <- c(volkswagen = "german", bmw = "german", mercedes = "german",
+              audi = "german", opel = "german",
+              renault = "french", peugeot = "french", citroen = "french",
+              ford = "american", fiat = "italian")
+df$veh_make_grp <- factor(make_grp[tolower(df$veh_make)])
+df$veh_make_grp[is.na(df$veh_make_grp)] <- "german"   # sécurité
+df$veh_make_grp <- relevel(df$veh_make_grp, ref = "german")
+
+# Nombre de places en 3 classes
+df$veh_seats_grp <- cut(df$veh_seats, c(-Inf, 2, 5, Inf),
+                        labels = c("small_1_2", "standard_3_5", "large_6_9"))
+df$veh_seats_grp <- relevel(df$veh_seats_grp, ref = "standard_3_5")
+
+# Facteurs, avec la modalité la plus fréquente en référence (comme en GLM)
+to_factor_ref_mode <- function(x) {
+  x <- factor(x)
+  relevel(x, ref = names(which.max(table(x))))
+}
+for (v in c("veh_fuel", "veh_type", "veh_use", "geo_region_fr",
+            "admi_risk_year"))
+  df[[v]] <- to_factor_ref_mode(df[[v]])
+
+# Regroupements testés à l'étape 5
+df$veh_fuel_grp <- df$veh_fuel
+levels(df$veh_fuel_grp)[levels(df$veh_fuel_grp) %in%
+                          c("hybrid", "electricity")] <- "hybrid_electric"
+df$veh_use_grp <- df$veh_use
+levels(df$veh_use_grp)[levels(df$veh_use_grp) %in%
+                         c("professional", "other")] <- "prof_other"
+
+df$log_expo <- log(df$admi_risk_exposure)
+
+cat("\nFréquence brute MD :", sum(df$claim_nb_tpl_md) / sum(df$admi_risk_exposure),
+    "\nFréquence brute BI :", sum(df$claim_nb_tpl_bi) / sum(df$admi_risk_exposure), "\n")
+
+# ----------------------------------------------------------------------------
+# 2. Apprentissage / validation (80/20, stratifié sur la présence de sinistre)
+# ----------------------------------------------------------------------------
+"""strat_split <- function(y, p = 0.8) {
+  idx <- split(seq_along(y), y > 0)
+  sort(unlist(lapply(idx, function(i) sample(i, round(p * length(i))))))
+}
+in_train <- strat_split(df$claim_nb_tpl_md + df$claim_nb_tpl_bi)
+train <- df[in_train, ]
+valid <- df[-in_train, ]
+cat("Apprentissage :", nrow(train), " / Validation :", nrow(valid), "\n")
+
+# ----------------------------------------------------------------------------
+# Outils
+# ----------------------------------------------------------------------------
+fit_gam <- function(resp, terms, data, nthreads = N_CORES) {
+  rhs <- if (length(terms)) paste(terms, collapse = " + ") else "1"
+  f <- as.formula(paste(resp, "~ offset(log_expo) +", rhs))
+  # sans spline (modèle nul ou facteurs seuls), bam échoue : on passe par gam
+  if (!any(grepl("^(s|ti|te)\\(", terms)))
+    return(gam(f, data = data, family = poisson(link = "log")))
+  # bam : version de gam optimisée pour les gros jeux de données (cf. cours)
+  bam(f, data = data, family = poisson(link = "log"),
+      method = "fREML", discrete = TRUE, nthreads = nthreads)
+}
+
+pois_loglik <- function(y, mu) sum(dpois(y, mu, log = TRUE))
+
+pois_deviance <- function(y, mu) {
+  2 * sum(ifelse(y > 0, y * log(y / mu), 0) - (y - mu))
+}
+
+make_folds <- function(y, k) {
+  # folds stratifiés sur y > 0 (sinistres rares)
+  f <- integer(length(y))
+  for (g in split(seq_along(y), y > 0)) f[g] <- sample(rep_len(1:k, length(g)))
+  split(seq_along(y), f)
+}
+
+cv_score <- function(resp, terms, data, folds) {
+  ll <- sapply(folds, function(test_idx) {
+    m  <- fit_gam(resp, terms, data[-test_idx, ], nthreads = 1)
+    mu <- predict(m, data[test_idx, ], type = "response")
+    pois_loglik(data[[resp]][test_idx], mu)
+  })
+  mean(ll)
+}"""
+
+# ----------------------------------------------------------------------------
+# 3. Sélection forward par validation croisée
+# ----------------------------------------------------------------------------
+# Variables candidates (effets simples). Les variables continues entrent par
+# une spline s(.), la localisation par une spline bivariée (lat, lng).
+CANDIDATES <- c(
+  "veh_fuel", "veh_type", "veh_use", "geo_region_fr",
+  "veh_seats_grp", "veh_make_grp", "driv_y_add_flg", "admi_risk_year",
+  "s(veh_age)", "s(cont_seniority)", "s(driv_m_age)",
+  "s(veh_value)", "s(veh_power)", "s(veh_weight)",
+  "s(geo_postcode_lat, geo_postcode_lng, k = 50)",
+  "s(driv_y_age, by = driv_y_add_of)"
+)
+# s(driv_y_age, by = .) n'a de sens que si le flag est déjà dans le modèle
+REQUIRES <- list("s(driv_y_age, by = driv_y_add_of)" = "driv_y_add_flg")
+
+forward_cv <- function(resp, data, candidates = CANDIDATES, k = K_FOLDS) {
+  folds    <- make_folds(data[[resp]], k)
+  current  <- character(0)
+  best     <- cv_score(resp, current, data, folds)
+  history  <- data.frame(step = 0, added = "(offset seul)", cv_loglik = best)
+  cat(sprintf("[%s] modèle nul : CV loglik = %.2f\n", resp, best))
+  repeat {
+    left <- setdiff(candidates, current)
+    left <- left[sapply(left, function(v)
+      is.null(REQUIRES[[v]]) || all(REQUIRES[[v]] %in% current))]
+    if (!length(left)) break
+    scores <- unlist(mclapply(left, function(v)
+      tryCatch(cv_score(resp, c(current, v), data, folds),
+               error = function(e) -Inf),
+      mc.cores = PAR_CORES))
+    names(scores) <- left
+    print(data.frame(cv_loglik = round(sort(scores, decreasing = TRUE), 2)))
+    if (max(scores) <= best) break
+    v_best  <- names(which.max(scores))
+    current <- c(current, v_best)
+    best    <- max(scores)
+    history <- rbind(history, data.frame(step = nrow(history),
+                                         added = v_best, cv_loglik = best))
+    cat(sprintf("  + %s  (CV loglik = %.2f)\n", v_best, best))
+  }
+  list(terms = current, history = history)
+}
+
+# ----------------------------------------------------------------------------
+# 4. Élimination backward par test du chi² de déviance (seuil 5 %)
+# ----------------------------------------------------------------------------
+backward_chisq <- function(resp, terms, data, alpha = 0.05) {
+  repeat {
+    full <- fit_gam(resp, terms, data)
+    # on ne retire pas le flag tant que la spline qui en dépend est présente
+    removable <- terms[!sapply(terms, function(v)
+      any(sapply(REQUIRES[intersect(names(REQUIRES), terms)],
+                 function(r) v %in% r)))]
+    pv <- sapply(removable, function(v) {
+      red <- fit_gam(resp, setdiff(terms, v), data)
+      a <- anova(red, full, test = "Chisq")
+      a[2, "Pr(>Chi)"]
+    })
+    print(round(pv, 4))
+    if (all(is.na(pv)) || max(pv, na.rm = TRUE) <= alpha) break
+    drop <- names(which.max(pv))
+    cat(sprintf("  - %s retirée (p = %.3f)\n", drop, max(pv, na.rm = TRUE)))
+    terms <- setdiff(terms, drop)
+  }
+  terms
+}
+
+# ----------------------------------------------------------------------------
+# 5. Regroupement de modalités : on garde la version groupée si elle ne
+#    dégrade pas significativement la déviance (p > 5 %) ou améliore l'AIC
+# ----------------------------------------------------------------------------
+try_grouping <- function(resp, terms, data, from, to, alpha = 0.05) {
+  if (!from %in% terms) return(terms)
+  new_terms <- sub(paste0("^", from, "$"), to, terms)
+  m_full <- fit_gam(resp, terms, data)
+  m_grp  <- fit_gam(resp, new_terms, data)
+  a <- anova(m_grp, m_full, test = "Chisq")
+  p <- a[2, "Pr(>Chi)"]
+  cat(sprintf("Regroupement %s -> %s : dDev = %.2f, p = %.4f, AIC %.2f -> %.2f\n",
+              from, to, a[2, "Deviance"], p, AIC(m_full), AIC(m_grp)))
+  if (is.na(p) || p > alpha || AIC(m_grp) < AIC(m_full)) new_terms else terms
+}
+
+# ----------------------------------------------------------------------------
+# 6. Interactions : ajout une à une, gardée si p < 5 % ET AIC diminue
+# ----------------------------------------------------------------------------
+INTERACTIONS <- list(
+  # variable(s) nécessaire(s) dans le modèle  ->  terme d'interaction
+  list(need = c("s(driv_m_age)", "driv_y_add_flg"),
+       term = "s(driv_m_age, by = driv_y_add_of)"),
+  list(need = c("s(driv_m_age)", "veh_use_grp"),
+       term = "s(driv_m_age, by = veh_use_grp)"),
+  list(need = c("s(veh_age)", "veh_use_grp"),
+       term = "s(veh_age, by = veh_use_grp)"),
+  list(need = c("s(veh_age)", "veh_fuel_grp"),
+       term = "s(veh_age, by = veh_fuel_grp)"),
+  list(need = c("s(driv_m_age)", "s(veh_weight)"),
+       term = "ti(driv_m_age, veh_weight)"),
+  list(need = c("s(driv_m_age)", "s(veh_age)"),
+       term = "ti(driv_m_age, veh_age)"),
+  list(need = c("s(cont_seniority)", "s(driv_m_age)"),
+       term = "ti(cont_seniority, driv_m_age)"),
+  list(need = c("s(cont_seniority)", "s(veh_weight)"),
+       term = "ti(cont_seniority, veh_weight)")
+)
+
+add_interactions <- function(resp, terms, data, alpha = 0.05) {
+  base <- fit_gam(resp, terms, data)
+  res  <- data.frame()
+  for (it in INTERACTIONS) {
+    need <- it$need
+    # le facteur peut être entré sous sa forme brute ou groupée
+    ok <- all(sapply(need, function(n)
+      n %in% terms || sub("_grp$", "", n) %in% terms))
+    if (!ok) next
+    term <- it$term
+    for (n in need) if (!n %in% terms && sub("_grp$", "", n) %in% terms)
+      term <- sub(n, sub("_grp$", "", n), term, fixed = TRUE)
+    m <- tryCatch(fit_gam(resp, c(terms, term), data), error = function(e) NULL)
+    if (is.null(m)) next
+    a <- anova(base, m, test = "Chisq")
+    p <- a[2, "Pr(>Chi)"]
+    res <- rbind(res, data.frame(interaction = term,
+                                 gain_deviance = a[2, "Deviance"],
+                                 p_value = p, AIC_base = AIC(base),
+                                 AIC_new = AIC(m)))
+    if (!is.na(p) && p < alpha && AIC(m) < AIC(base)) {
+      cat(sprintf("  + interaction %s retenue (p = %.4f)\n", term, p))
+      terms <- c(terms, term)
+      base  <- m
+    }
+  }
+  print(res, digits = 4)
+  list(terms = terms, table = res)
+}
+
+# ----------------------------------------------------------------------------
+# Pipeline complet pour une garantie
+# ----------------------------------------------------------------------------
+build_gam <- function(resp) {
+  cat("\n================  ", resp, "  ================\n")
+  fw <- forward_cv(resp, train)
+  write.csv(fw$history, file.path(OUT_DIR, paste0(resp, "_forward_cv.csv")),
+            row.names = FALSE)
+  terms <- backward_chisq(resp, fw$terms, train)
+  terms <- try_grouping(resp, terms, train, "veh_fuel", "veh_fuel_grp")
+  terms <- try_grouping(resp, terms, train, "veh_use",  "veh_use_grp")
+  terms <- backward_chisq(resp, terms, train)
+  inter <- add_interactions(resp, terms, train)
+  write.csv(inter$table, file.path(OUT_DIR, paste0(resp, "_interactions.csv")),
+            row.names = FALSE)
+  inter$terms
+}
+
+# Formules de repli (utilisées si RUN_SELECTION = FALSE) : résultat de la
+# sélection obtenue sur sample_auto_ulb_train_80.csv avec SEED = 2025.
+FINAL_MD <- c("s(driv_m_age)", "geo_region_fr", "s(cont_seniority)",
+              "veh_fuel", "s(veh_age)", "veh_type")
+FINAL_BI <- c("s(cont_seniority)",
+              "s(geo_postcode_lat, geo_postcode_lng, k = 50)",
+              "s(driv_m_age)")
+
+if (RUN_SELECTION) {
+  t0 <- Sys.time()
+  FINAL_MD <- build_gam("claim_nb_tpl_md")
+  FINAL_BI <- build_gam("claim_nb_tpl_bi")
+  print(Sys.time() - t0)
+}
+cat("\nTermes retenus MD :", paste(FINAL_MD, collapse = " + "), "\n")
+writeLines(c(paste("MD :", paste(FINAL_MD, collapse = " + ")),
+             paste("BI :", paste(FINAL_BI, collapse = " + "))),
+           file.path(OUT_DIR, "termes_retenus.txt"))
+cat("Termes retenus BI :", paste(FINAL_BI, collapse = " + "), "\n")
+
+# ----------------------------------------------------------------------------
+# Outils graphiques : effets en RELATIVITÉ par rapport à un profil médian
+# ----------------------------------------------------------------------------
+# plot(gam) centre chaque courbe de façon technique, ce qui rend les valeurs
+# difficiles à lire. Ici chaque courbe vaut 1 pour la valeur médiane de la
+# variable : 2 = deux fois plus de sinistres, 0,5 = deux fois moins.
+# Relativité(x) = exp(f(x) - f(réf)) ; l'IC 95 % porte sur cette différence
+# et utilise la matrice de covariance des coefficients (m$Vp).
+
+relativite <- function(m, var, ref = median(train[[var]]), titre = var,
+                       couleur = "#1f5f9e", n = 200) {
+  xs <- seq(min(train[[var]]), max(train[[var]]), length.out = n)
+  nd <- train[rep(1, n + 1), ]          # n points + le profil de référence
+  nd[[var]] <- c(xs, ref)
+  X  <- predict(m, nd, type = "lpmatrix", discrete = FALSE)
+  sm <- m$smooth[[which(sapply(m$smooth, function(s)
+          identical(s$term, var) && s$by == "NA"))]]
+  cols <- sm$first.para:sm$last.para
+  D   <- sweep(X[1:n, cols, drop = FALSE], 2, X[n + 1, cols])  # X(x) - X(réf)
+  fit <- drop(D %*% coef(m)[cols])                              # f(x) - f(réf)
+  se  <- sqrt(rowSums((D %*% m$Vp[cols, cols]) * D))
+  y <- exp(fit); lo <- exp(fit - 1.96 * se); hi <- exp(fit + 1.96 * se)
+  plot(xs, y, type = "n", log = "y", ylim = range(c(lo, hi)),
+       xlab = titre, ylab = paste0("Relativité (réf. = ", round(ref, 1), ")"),
+       main = titre)
+  polygon(c(xs, rev(xs)), c(lo, rev(hi)), col = "#d6e4f3", border = NA)
+  lines(xs, y, lwd = 2, col = couleur)
+  abline(h = 1, lty = 2, col = "grey50")
+  abline(v = ref, lty = 3, col = "grey60")
+  invisible(data.frame(x = xs, relativite = y, ic_bas = lo, ic_haut = hi))
+}
+
+carte_spatiale <- function(m, titre = "Effet géographique (relativité)") {
+  tt  <- predict(m, train, type = "terms")
+  z   <- tt[, grep("geo_postcode_lat", colnames(tt))[1]]
+  pts <- unique(data.frame(lng = train$geo_postcode_lng,
+                           lat = train$geo_postcode_lat, z = z))
+  rel <- exp(pts$z - median(z))         # relativité / localisation médiane
+  pal <- colorRampPalette(c("#2c7bb6", "#ffffbf", "#d7191c"))(50)
+  br  <- seq(log(min(rel)), log(max(rel)), length.out = 51)
+  plot(pts$lng, pts$lat, pch = 16, cex = 1, asp = 1.5,
+       col = pal[cut(log(rel), br, include.lowest = TRUE)],
+       xlab = "Longitude", ylab = "Latitude", main = titre)
+  legend("bottomleft", bty = "n", pch = 16, title = "Relativité",
+         legend = sprintf("%.2f", exp(br[c(1, 26, 51)])),
+         col = pal[c(1, 25, 50)])
+  invisible(cbind(pts, relativite = rel))
+}
+
+TITRES <- c(driv_m_age = "Âge du conducteur principal",
+            cont_seniority = "Ancienneté du contrat (années)",
+            veh_age = "Âge du véhicule (années)",
+            veh_value = "Valeur du véhicule",
+            veh_power = "Puissance du véhicule",
+            veh_weight = "Poids du véhicule",
+            driv_y_age = "Âge du second conducteur")
+
+# Trace tous les effets lissés d'un modèle sur une même page :
+#  - spline à une variable      -> courbe en relativité + IC 95 %
+#  - spline spatiale (lat, lng) -> carte, placée en dernier
+#  - autre (by =, ti(...))      -> graphique standard de mgcv
+trace_effets <- function(m, couleur = "#1f5f9e") {
+  sm <- m$smooth
+  if (!length(sm)) return(invisible(NULL))
+  spatial <- sapply(sm, function(s) "geo_postcode_lat" %in% s$term)
+  ordre <- c(which(!spatial), which(spatial))
+  n <- length(ordre)
+  par(mfrow = if (n <= 3) c(1, n) else c(2, ceiling(n / 2)),
+      mar = c(4.3, 4.5, 2.6, 1))
+  for (i in ordre) {
+    s <- sm[[i]]
+    if (spatial[i]) {
+      carte_spatiale(m)
+    } else if (length(s$term) == 1 && s$by == "NA") {
+      v <- s$term
+      relativite(m, v, titre = if (v %in% names(TITRES)) TITRES[[v]] else v,
+                 couleur = couleur)
+    } else {
+      plot(m, select = i, trans = exp, shade = TRUE, scale = 0,
+           seWithMean = TRUE, scheme = 2)
+    }
+  }
+}
+
+# Fréquence observée vs prédite par décile de fréquence prédite (validation)
+trace_deciles <- function(mu_va, y_va, label) {
+  par(mfrow = c(1, 1), mar = c(4.3, 4.5, 2.6, 1))
+  f   <- mu_va / valid$admi_risk_exposure
+  dec <- cut(f, unique(quantile(f, 0:10 / 10)), include.lowest = TRUE)
+  obs <- tapply(y_va, dec, sum)  / tapply(valid$admi_risk_exposure, dec, sum)
+  pre <- tapply(mu_va, dec, sum) / tapply(valid$admi_risk_exposure, dec, sum)
+  plot(seq_along(obs), obs, type = "b", lty = 2, pch = 1,
+       ylim = range(c(obs, pre)), xlab = "Décile de fréquence prédite",
+       ylab = "Fréquence annuelle", main = paste(label, "- validation"))
+  lines(seq_along(pre), pre, type = "b", pch = 16)
+  legend("topleft", c("observée", "prédite"), lty = c(2, 1), pch = c(1, 16))
+}
+
+# ----------------------------------------------------------------------------
+# 7. Modèles finaux : résumé, graphes, déviance train / validation
+# ----------------------------------------------------------------------------
+evaluate <- function(resp, terms, label) {
+  m    <- fit_gam(resp, terms, train)
+  m0   <- fit_gam(resp, character(0), train)
+  sink(file.path(OUT_DIR, paste0(label, "_summary.txt")))
+  print(summary(m))
+  # contrôle de k (edf proche de k' et p-value faible -> augmenter k)
+  print(tryCatch(k.check(m), error = function(e) "k.check indisponible"))
+  sink()
+  print(summary(m))
+
+  mu_tr <- fitted(m)
+  mu_va <- predict(m, valid, type = "response")
+  y_tr  <- train[[resp]]
+  y_va  <- valid[[resp]]
+  tab <- data.frame(
+    modele      = c("nul (offset seul)", "GAM final"),
+    deviance    = c(deviance(m0), deviance(m)),
+    AIC         = c(AIC(m0), AIC(m)),
+    dev_train   = c(pois_deviance(y_tr, fitted(m0)), pois_deviance(y_tr, mu_tr)),
+    dev_valid   = c(pois_deviance(y_va, predict(m0, valid, type = "response")),
+                    pois_deviance(y_va, mu_va)),
+    loglik_valid = c(pois_loglik(y_va, predict(m0, valid, type = "response")),
+                     pois_loglik(y_va, mu_va)))
+  tab$err_train <- tab$dev_train / nrow(train)
+  tab$err_valid <- tab$dev_valid / nrow(valid)
+  print(tab, digits = 6)
+  write.csv(tab, file.path(OUT_DIR, paste0(label, "_deviance.csv")),
+            row.names = FALSE)
+
+  # Contrôle du total : nb observé vs nb prédit (train et validation)
+  cat(sprintf("%s  observé / prédit  train : %d / %.1f   valid : %d / %.1f\n",
+              label, sum(y_tr), sum(mu_tr), sum(y_va), sum(mu_va)))
+
+  # Graphiques : couleur bleue (matériels) ou rouge (corporels)
+  couleur <- if (label == "BI") "#a23b3b" else "#1f5f9e"
+
+  # 1) affichage à l'écran (onglet Plots de RStudio / fenêtre graphique)
+  if (interactive()) {
+    trace_effets(m, couleur)
+    trace_deciles(mu_va, y_va, label)
+  }
+  # 2) image PNG des effets, comme dans le rapport
+  png(file.path(OUT_DIR, paste0(label, "_effets_lisses.png")),
+      1650, 560, res = 140)
+  trace_effets(m, couleur)
+  invisible(dev.off())
+  # 3) PDF : effets + observé vs prédit
+  pdf(file.path(OUT_DIR, paste0(label, "_effets_lisses.pdf")), 12, 4.2)
+  trace_effets(m, couleur)
+  trace_deciles(mu_va, y_va, label)
+  invisible(dev.off())
+
+  saveRDS(m, file.path(OUT_DIR, paste0(label, "_gam.rds")))
+  invisible(m)
+}
+
+gam_md <- evaluate("claim_nb_tpl_md", FINAL_MD, "MD")
+gam_bi <- evaluate("claim_nb_tpl_bi", FINAL_BI, "BI")
+
+# ----------------------------------------------------------------------------
+# 8a. Comparaison avec un GLM (mêmes variables, continues en linéaire)
+# ----------------------------------------------------------------------------
+compare_glm <- function(resp, terms, m_gam, label) {
+  lin <- unique(unlist(lapply(terms, function(t) {
+    if (!grepl("^(s|ti)\\(", t)) return(t)
+    v <- setdiff(all.vars(str2lang(t)), "driv_y_add_of")
+    # âge du 2e conducteur : seulement quand il existe
+    sub("^driv_y_age$", "driv_y_age:driv_y_add_flg", v)
+  })))
+  f <- as.formula(paste(resp, "~ offset(log_expo) +", paste(lin, collapse = " + ")))
+  m_glm <- glm(f, data = train, family = poisson(link = "log"))
+  p_glm <- predict(m_glm, valid, type = "response")
+  p_gam <- predict(m_gam, valid, type = "response")
+  out <- data.frame(modele = c("GLM", "GAM"),
+                    dev_valid = c(pois_deviance(valid[[resp]], p_glm),
+                                  pois_deviance(valid[[resp]], p_gam)),
+                    total_predit = c(sum(p_glm), sum(p_gam)),
+                    total_observe = sum(valid[[resp]]))
+  print(out)
+  write.csv(out, file.path(OUT_DIR, paste0(label, "_glm_vs_gam.csv")),
+            row.names = FALSE)
+  trace_cmp <- function() {
+    par(mfrow = c(1, 1), mar = c(4.3, 4.5, 2.6, 1))
+    plot(p_glm / valid$admi_risk_exposure, p_gam / valid$admi_risk_exposure,
+         pch = 16, cex = 0.3, col = "#1f5f9e55",
+         xlab = "Fréquence prédite GLM", ylab = "Fréquence prédite GAM",
+         main = paste(label, "- GLM vs GAM (validation)"))
+    abline(0, 1, col = "red")
+  }
+  if (interactive()) trace_cmp()
+  pdf(file.path(OUT_DIR, paste0(label, "_glm_vs_gam.pdf")), 6, 6)
+  trace_cmp()
+  invisible(dev.off())
+}
+compare_glm("claim_nb_tpl_md", FINAL_MD, gam_md, "MD")
+compare_glm("claim_nb_tpl_bi", FINAL_BI, gam_bi, "BI")
+
+# ----------------------------------------------------------------------------
+# 8b. Vérification : backfitting « manuel » sur l'âge du conducteur (cours)
+#     On fixe tout le reste en offset, on agrège par âge et on réestime la
+#     spline. Si le GAM est bien convergé, la correction doit rester ≈ 1.
+# ----------------------------------------------------------------------------
+if (any(grepl("^s\\(driv_m_age\\)$", FINAL_MD))) {
+  tmp <- train
+  tmp$pred <- fitted(gam_md)
+  mm <- aggregate(cbind(obs = claim_nb_tpl_md, exp = pred) ~ driv_m_age,
+                  data = tmp, FUN = sum)
+  corr <- gam(obs ~ s(driv_m_age), offset = log(exp),
+              family = poisson(), data = mm)
+  trace_bf <- function() {
+    par(mfrow = c(1, 1), mar = c(4.3, 4.5, 2.6, 1))
+    plot(corr, trans = exp, shade = TRUE, scale = 0,
+         xlab = "Âge du conducteur principal",
+         ylab = "Correction multiplicative",
+         main = "Backfitting manuel - driv_m_age")
+    abline(h = 1, col = "red", lty = 2)
+  }
+  if (interactive()) trace_bf()
+  pdf(file.path(OUT_DIR, "MD_backfitting_check.pdf"), 6, 5)
+  trace_bf()
+  invisible(dev.off())
+  cat("Correction backfitting (devrait être ~1) : range =",
+      round(range(exp(predict(corr))), 3), "\n")
+}
+
+cat("\nTerminé. Résultats dans le dossier :", normalizePath(OUT_DIR), "\n")
